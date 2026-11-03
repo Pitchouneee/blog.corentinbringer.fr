@@ -1,0 +1,92 @@
+---
+title: "HAProxy"
+description: "Pense-bêtes HAProxy et HAProxy Enterprise (HAPEE) : valider la configuration, recharger sans couper les connexions et corriger à chaud la résolution DNS d'un serveur."
+---
+
+# Pense-bête HAProxy / HAPEE
+
+## Valider la configuration avant d'appliquer
+
+**Le contexte :** Une erreur de syntaxe dans la configuration empêche HAProxy de démarrer. Le mode `-c` analyse le fichier sans lancer le service et retourne un code de sortie non nul en cas d'erreur.
+
+### HAProxy communautaire
+```bash
+haproxy -c -f /etc/haproxy/haproxy.cfg
+```
+
+### HAProxy Enterprise (HAPEE)
+Le binaire et le chemin dépendent de la version installée (ex. `2.8r1`).
+```bash
+/opt/hapee-<VERSION>/sbin/hapee-lb -c -f /etc/hapee-<VERSION>/hapee-lb.cfg
+```
+
+*Si la configuration est valide, la commande affiche `Configuration file is valid`.*
+
+---
+
+## Recharger plutôt que redémarrer
+
+**Le contexte :** Un `restart` arrête le processus puis le relance. Toutes les connexions en cours sont coupées. Un `reload` démarre de nouveaux workers avec la nouvelle configuration, et les anciens terminent les connexions existantes avant de s'arrêter.
+
+```bash
+# HAProxy communautaire
+sudo systemctl reload haproxy
+
+# HAPEE
+sudo systemctl reload hapee-<VERSION>-lb
+```
+
+Enchaîner la vérification et le rechargement évite d'appliquer une configuration cassée :
+```bash
+haproxy -c -f /etc/haproxy/haproxy.cfg && sudo systemctl reload haproxy
+```
+
+---
+
+## Résolution dynamique : vérifier et forcer l'IP d'un serveur
+
+**Le contexte :** Lorsqu'un serveur est déclaré par son FQDN avec une section `resolvers`, HAProxy résout le nom à l'exécution. Après une fusion de configurations ou un changement DNS, il arrive qu'un backend pointe encore vers une ancienne IP.
+
+### Lire l'état des serveurs via le socket d'administration
+```bash
+echo "show servers state" | sudo socat stdio unix-connect:/var/run/hapee-lb.sock | grep <NOM_BACKEND>
+```
+
+Exemple de sortie :
+```text
+40 bk_app_a 1 k8s 10.0.0.200 2 0 1 1 678092 9 3 4 6 0 0 0 app-a.example.fr 443 - 1 0 - - 0
+92 bk_app_b 1 k8s 10.0.0.100 2 0 1 1 678109 9 3 4 6 0 0 0 app-b.example.fr 443 - 1 0 - - 0
+```
+
+Colonnes utiles :
+
+| Position | Champ | Exemple |
+|---|---|---|
+| 2 | Nom du backend | `bk_app_b` |
+| 4 | Nom du serveur | `k8s` |
+| 5 | IP actuellement utilisée | `10.0.0.100` |
+| 6 | État opérationnel (`2` = en service) | `2` |
+| 18 | FQDN déclaré | `app-b.example.fr` |
+| 19 | Port | `443` |
+
+Comparer l'IP de la colonne 5 avec la résolution réelle du FQDN :
+```bash
+dig +short app-b.example.fr
+```
+
+L'état des résolveurs (requêtes envoyées, erreurs, timeouts) se consulte avec :
+```bash
+echo "show resolvers" | sudo socat stdio unix-connect:/var/run/hapee-lb.sock
+```
+
+### Forcer l'IP à la main
+```bash
+echo "set server bk_app_b/k8s addr 10.0.0.200 port 443" | sudo socat stdio unix-connect:/var/run/hapee-lb.sock
+```
+
+Réponse attendue :
+```text
+IP changed from '10.0.0.100' to '10.0.0.200' by 'stats socket command'
+```
+
+> **⚠️ Avertissement :** La commande `set server` modifie uniquement l'état en mémoire. Un `reload` ou un `restart` repart de la configuration et de la résolution DNS. Si le résolveur reçoit une nouvelle réponse, il peut aussi écraser la valeur forcée. Corriger la cause (enregistrement DNS, section `resolvers`, configuration fusionnée) reste nécessaire pour un résultat durable.
