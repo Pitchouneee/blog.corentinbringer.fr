@@ -1,0 +1,52 @@
+---
+title: "GitLab"
+description: "Pense-bêtes GitLab auto-hébergé : retrouver dans les logs Rails qui a modifié la méthode de fusion (merge_method) d'un projet."
+---
+
+# Pense-bête GitLab
+
+## Audit : qui a modifié la méthode de fusion d'un projet ?
+
+**Le contexte :** La méthode de fusion d'un projet (`merge`, `rebase_merge` ou `ff`) se change depuis l'interface web (Settings > Merge requests) ou via l'API (`PUT /projects/:id`). Les deux chemins laissent une trace dans les logs Rails :
+
+* `api_json.log` pour les appels API ;
+* `production_json.log` pour les requêtes de l'interface web.
+
+La commande ci-dessous extrait de ces deux fichiers, rotations comprises, chaque requête d'écriture qui contient `merge_method`.
+
+```bash
+sudo sh -c 'zcat -f /var/log/gitlab/gitlab-rails/api_json.log* /var/log/gitlab/gitlab-rails/production_json.log*' \
+| grep merge_method \
+| jq -Rr 'fromjson?
+  | select(.method == "PUT" or .method == "PATCH" or .method == "POST")
+  | [.time,
+     (.username // ."meta.user" // "?"),
+     (."meta.project" // .path),
+     ((.params | tostring | capture("merge_method\"(,\"value\")?:\"(?<m>[a-z_]+)\"").m) // "?"),
+     (.status // "?")]
+  | @tsv' \
+| sort
+```
+
+Exemple de sortie :
+```text
+2026-11-11T08:31:04.112Z  j.dupont   groupe/app-a  ff            200
+2026-11-11T09:02:47.530Z  svc-ci     groupe/app-b  rebase_merge  200
+```
+
+Colonnes : horodatage UTC, utilisateur, projet, valeur demandée, code HTTP.
+
+### Détails de la commande
+
+| Élément | Rôle |
+|---|---|
+| `sudo sh -c '…'` | Le répertoire `gitlab-rails` n'est lisible que par root. Sans `sh -c`, le glob est développé par l'utilisateur courant et ne trouve aucun fichier. |
+| `zcat -f` | Lit indifféremment les fichiers compressés (`.gz`) et le fichier courant. |
+| `fromjson?` | Ignore une ligne tronquée ou non JSON au lieu d'interrompre `jq`. |
+| `capture(…)` | Couvre les deux formats de `params`. Dans `api_json.log`, les paramètres sont une liste `{"key":"merge_method","value":"ff"}`. Dans `production_json.log`, ils sont imbriqués sous `project` : `"merge_method":"ff"`. |
+| `.status` | Distingue une modification appliquée (`200`, `302` côté web) d'une tentative refusée (`400`, `403`). |
+
+> **⚠️ Limites :**
+> * Les logs indiquent la valeur **demandée**, pas l'ancienne valeur. Pour reconstituer l'historique, comparer les lignes successives d'un même projet.
+> * La profondeur dépend de la rotation configurée (`logging['logrotate_rotate']` dans `gitlab.rb`, 30 fichiers par défaut). Au-delà, les traces ont disparu du serveur.
+> * Sur une installation multi-nœuds, lancer la commande sur chaque nœud Rails.
